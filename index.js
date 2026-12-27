@@ -20233,6 +20233,261 @@ var __dbSite = (function () {
   };
 })();
 
+// ==== 搜剧AI（souju21_spider.py 移植） start ====
+var __sjSpider = (function () {
+  var crypto = require("node:crypto"), https = require("node:https"), zlib = require("node:zlib");
+  var HOSTS = ["souju21.com", "souju.ai"], KEY = "f39d73aa7a6426203cdee1ef17b31d3b7ea8c23f4c59c62a3a8aa0f39ee5e79d";
+  var UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+  var SCORE = { "bytevod-cloudflare-4k": 320, "bytevod-lv5": 310, "bytevod-lv3": 128, "bytevod-lv2": 126, "official-v": 124, "bytevod-yun-1080": 122, "official-m": 120, "official-r": 118, dong: 116, bytedance: 112, "official-hot-playback": 104, yyzy1080: 60, xinlang: 58, jisu: 56, hongniu: 54, wsyzy: 52, xigua: 50, ffzy: 48, lzi: 46, bfzy: 44, tkm3u8: 42, "bytevod-cloudflare": 30 };
+  var KINDS = { movie: "电影", series: "电视剧", anime: "动漫", variety: "综艺", short_drama: "短剧", documentary: "纪录片" };
+  var hostIdx = 0, agent = new https.Agent({ keepAlive: true, maxSockets: 10 }), CACHE = new Map(), MEMO = new Map();
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function cached(key, ttl, load) {
+    var c = CACHE.get(key);
+    if (c && c.x > Date.now()) return c.v;
+    if (CACHE.size > 800) Array.from(CACHE.keys()).slice(0, 100).forEach(function (k) { CACHE.delete(k); });
+    var v = load();
+    CACHE.set(key, { v: v, x: Date.now() + ttl * 1000 });
+    v.catch(function () { CACHE.delete(key); });
+    return v;
+  }
+  function raw(method, path, body) {
+    var host = HOSTS[hostIdx % HOSTS.length], ts = String(Date.now()), nonce = crypto.randomBytes(16).toString("hex");
+    var payload = body ? Buffer.from(JSON.stringify(body)) : null;
+    var h = {
+      "x-ai-movie-site-host": host, "x-ai-movie-timestamp": ts, "x-ai-movie-nonce": nonce,
+      "x-ai-movie-signature": crypto.createHmac("sha256", KEY).update([method, path, ts, nonce].join("\n")).digest("hex"),
+      "x-ai-movie-client-name": "movie-search-frontend", "x-ai-movie-client-version": "1.0.0",
+      "x-ai-movie-build-version": "dongpiandi-v2026.12.14.3-episode-fullscreen-fb7a7813c5dd-web",
+      "x-ai-movie-protocol-version": "2026-07-05.library-v2.playback-v1",
+      accept: "application/json, text/plain, */*", "accept-encoding": "gzip, deflate", "accept-language": "zh-CN,zh;q=0.9,en;q=0.6",
+      "user-agent": UA, origin: "https://" + host, referer: "https://" + host + "/"
+    };
+    if (payload) { h["content-type"] = "application/json"; h["content-length"] = String(payload.length); }
+    return new Promise(function (resolve, reject) {
+      var rq = https.request({ host: host, path: path, method: method, headers: h, agent: agent }, function (res) {
+        var parts = [];
+        res.on("data", function (c) { parts.push(c); });
+        res.on("error", reject);
+        res.on("end", function () {
+          try {
+            var b = Buffer.concat(parts), enc = res.headers["content-encoding"];
+            if (enc === "gzip") b = zlib.gunzipSync(b); else if (enc === "deflate") b = zlib.inflateSync(b);
+            resolve({ status: res.statusCode, text: b.toString("utf8") });
+          } catch (e) { reject(e); }
+        });
+      });
+      rq.setTimeout(9000, function () { rq.destroy(new Error("timeout")); });
+      rq.on("error", reject);
+      rq.end(payload);
+    });
+  }
+  async function api(method, path, body) {
+    for (var att = 0; ; att++) {
+      var r;
+      try { r = await raw(method, path, body); }
+      catch (e) { if (att >= 2) throw e; hostIdx++; await sleep(120 * (att + 1)); continue; }
+      if ((r.status === 429 || r.status >= 500) && att < 2) { await sleep(250 * Math.pow(2, att) + Math.random() * 200); continue; }
+      if (r.status >= 400) throw new Error("搜剧AI HTTP " + r.status);
+      return JSON.parse(r.text || "{}");
+    }
+  }
+  var get = function (p, ttl) { return cached(p, ttl, function () { return api("GET", p); }); };
+  var qs = function (o) { return Object.keys(o).filter(function (k) { return o[k] !== "" && o[k] != null; }).map(function (k) { return k + "=" + encodeURIComponent(o[k]); }).join("&"); };
+  var clean = function (v, n) { return String(v == null ? "" : v).replace(/\s+/g, " ").trim().slice(0, n || 120); };
+  function card(c) {
+    c = c || {};
+    return { vod_id: String(c.id || ""), vod_name: clean(c.title, 80), vod_pic: c.poster_url || c.carousel_url || c.backdrop_url || "",
+      vod_remarks: clean(c.remarks, 40) || (c.genres || []).slice(0, 2).join("、"), vod_year: String(c.year || "") };
+  }
+  var cards = function (d) { return ((d && d.cards) || []).map(card).filter(function (v) { return v.vod_id; }); };
+  function boot() {
+    return cached("boot", 1800, async function () {
+      var ui = (await api("GET", "/v1/runtime/bootstrap")).catalog_ui || {}, cls = [], filters = {}, seen = {};
+      (ui.channels || []).forEach(function (c) {
+        if (!c.key || c.key === "recommend" || c.key === "updates" || seen[c.key]) return;
+        seen[c.key] = 1; cls.push({ type_id: c.key, type_name: c.label || c.key });
+      });
+      (ui.catalogs || []).forEach(function (cat) {
+        var fl = [];
+        (cat.rows || []).forEach(function (row) {
+          if (!row.key) return;
+          var vals = [{ n: "全部", v: "" }];
+          (row.options || []).forEach(function (o) {
+            var label = o.label || o.key;
+            if (o.enabled === false || !label) return;
+            var p = o.params;
+            vals.push({ n: label, v: p && Object.keys(p).length ? qs(p) : row.key + "=" + (o.key || "") });
+          });
+          if (vals.length > 1) fl.push({ key: row.key, name: row.label || row.key, value: vals });
+        });
+        if (cat.kind && fl.length) filters[cat.kind] = fl;
+        if (cat.kind && !cls.some(function (c) { return c.type_id === cat.kind; })) cls.push({ type_id: cat.kind, type_name: KINDS[cat.kind] || cat.kind });
+      });
+      return { cls: cls, filters: filters };
+    });
+  }
+  async function homeList() {
+    var out = [], seen = {};
+    try {
+      ((await get("/v1/feed/home", 300)).sections || []).forEach(function (s) {
+        (s.cards || []).forEach(function (c) { var v = card(c); if (v.vod_id && !seen[v.vod_id] && out.length < 120) { seen[v.vod_id] = 1; out.push(v); } });
+      });
+    } catch (e) { }
+    return out;
+  }
+  async function episodes(vid) {
+    var out = [], offset = 0;
+    while (out.length < 4000) {
+      var d;
+      try { d = await get("/v1/catalog/" + encodeURIComponent(vid) + "/episodes?limit=200&offset=" + offset + "&fallback=default", 600); } catch (e) { break; }
+      var chunk = Array.isArray(d.episodes) ? d.episodes : (Array.isArray(d.items) ? d.items : []);
+      chunk.forEach(function (e) {
+        if (!e || !e.token) return;
+        var n = parseInt(e.number || e.sequence_index, 10) || 0;
+        out.push({ n: n, title: e.title || "第" + n + "集", token: String(e.token) });
+      });
+      var total = (d.episode_pagination || {}).total_count;
+      offset += chunk.length;
+      if (chunk.length < 200 || (total && offset >= total)) break;
+    }
+    return out.sort(function (a, b) { return a.n - b.n; });
+  }
+  var is4k = function (label, p) { return /4k/i.test(p || "") || /4k|2160|uhd/i.test(label || ""); };
+  function lines(token) {
+    return cached("lines:" + token, 600, async function () {
+      var d = await api("GET", "/v1/playback/resolve/" + encodeURIComponent(token) + "?view=compact");
+      return (d.line_options || []).map(function (o) {
+        var url = String((o && o.url) || "");
+        if (!url || o.provider_id === "official-mj-hls") return null;
+        var ticket = url.indexOf("resolve://") === 0 ? url.slice(10) : "", direct = !ticket && /^https?:\/\//i.test(url);
+        var label = o.label || o.play_from || "线路", p = o.provider_id || "", kind = o.url_kind || "", sc;
+        if (is4k(label, p)) sc = (SCORE[p] || 300) + (direct ? 20 : 0) + (kind === "m3u8" ? 10 : 0);
+        else sc = (SCORE[p] || 40) + (direct ? 40 : 0) + (kind === "m3u8" ? 30 : kind === "mp4" ? 22 : 0) + (/蓝光/.test(label) ? 18 : 0) + (/1080/.test(label) ? 14 : 0) + (/高清/.test(label) ? 8 : 0) - (/海外/.test(label) ? 12 : 0);
+        return { label: label, p: p, url: ticket ? "" : url, ticket: ticket, direct: direct, score: sc };
+      }).filter(Boolean).sort(function (a, b) { return b.score - a.score; });
+    });
+  }
+  function header(p) {
+    var ref = "https://" + HOSTS[hostIdx % HOSTS.length] + "/";
+    if (["xigua", "bytedance", "bytevod-lv2", "bytevod-cloudflare"].indexOf(p) >= 0) ref = "https://www.ixigua.com/";
+    var h = { "User-Agent": UA, Referer: ref };
+    if (is4k("", p) || p === "bytevod-lv5") h.Accept = "*/*";
+    return h;
+  }
+  async function probe(url, extra) {
+    try {
+      var u = new URL(url), h = { "user-agent": UA, accept: "*/*", range: "bytes=0-2047", referer: u.protocol + "//" + u.hostname + "/" };
+      Object.keys(extra || {}).forEach(function (k) { h[k.toLowerCase()] = extra[k]; });
+      var res = await fetch(url, { headers: h, signal: AbortSignal.timeout(5000) });
+      if (res.status !== 200 && res.status !== 206) return false;
+      var rd = res.body.getReader(), c = await rd.read();
+      rd.cancel().catch(function () { });
+      if (!c.value || !c.value.length) return false;
+      return !(u.pathname.toLowerCase().indexOf(".m3u8") >= 0 && /<html|<body/i.test(Buffer.from(c.value.subarray(0, 300)).toString()));
+    } catch (e) { return false; }
+  }
+  async function tryLine(l) {
+    if (l.ticket) {
+      var line = (await cached("tk:" + l.ticket, 1200, function () { return api("POST", "/v1/playback/resolve-line?view=compact", { ticket: l.ticket }); })).line || {};
+      if (!/^https?:\/\//i.test(line.url || "")) throw new Error("no url");
+      var h = Object.assign({}, line.header || {});
+      if (!Object.keys(h).some(function (k) { return k.toLowerCase() === "user-agent"; })) h["User-Agent"] = UA;
+      if (!await probe(line.url, h)) throw new Error("dead");
+      return { url: line.url, header: h };
+    }
+    if (!await probe(l.url)) throw new Error("dead");
+    return { url: l.url, header: header(l.p) };
+  }
+  // 指定线路 → 4K → 直连前 4 条竞速 → 票据前 4 条竞速 → 直连兜底
+  async function pick(token, prefer) {
+    var key = token + "|" + prefer, m = MEMO.get(key);
+    if (m && m.x > Date.now()) return m.v;
+    var all = await lines(token), v = null;
+    var one = async function (l) { try { return await tryLine(l); } catch (e) { return null; } };
+    var race = async function (arr) { try { return arr.length ? await Promise.any(arr.slice(0, 4).map(tryLine)) : null; } catch (e) { return null; } };
+    if (prefer) { var want = all.find(function (l) { return l.p === prefer; }); if (want) v = await one(want); }
+    else { var four = all.filter(function (l) { return l.ticket && is4k(l.label, l.p); }); for (var i = 0; i < four.length && !v; i++) v = await one(four[i]); }
+    if (!v) v = await race(all.filter(function (l) { return l.direct; }));
+    if (!v) v = await race(all.filter(function (l) { return l.ticket; }));
+    if (!v) { var d = all.find(function (l) { return l.direct; }); if (d) return { url: d.url, header: header(d.p) }; return null; }
+    if (MEMO.size > 300) MEMO.clear();
+    MEMO.set(key, { v: v, x: Date.now() + 1200000 });
+    return v;
+  }
+  function params(filters) {
+    var o = {};
+    Object.keys(filters || {}).forEach(function (k) {
+      var v = String(filters[k] || "").trim();
+      if (!v) return;
+      if (v.indexOf("=") < 0) { o[k] = v; return; }
+      v.split("&").forEach(function (x) { var i = x.indexOf("="); if (i > 0) o[x.slice(0, i)] = decodeURIComponent(x.slice(i + 1)); });
+    });
+    return o;
+  }
+  var body = function (req) { return (req && req.body) || {}; };
+  return {
+    meta: { key: "souju", name: "「直」搜剧AI", type: 3 },
+    api: async function (t) {
+      t.post("/init", async function () { return {}; });
+      t.post("/home", async function () {
+        var r = await Promise.all([boot().catch(function () { return null; }), homeList()]);
+        var b = r[0] || { cls: Object.keys(KINDS).map(function (k) { return { type_id: k, type_name: KINDS[k] }; }), filters: {} };
+        return { class: b.cls, filters: b.filters, list: r[1] };
+      });
+      t.post("/category", async function (req) {
+        var q = body(req), page = Math.max(1, parseInt(q.page, 10) || 1), extra = params(q.filters), list = [], more = true;
+        var all = Object.assign({ kind: q.id || "movie", page: page, limit: 20, sort: extra.sort || "heat_desc" }, extra);
+        try {
+          var d = await get("/v1/browse/catalog?" + qs(all), 180);
+          list = cards(d); more = (d.pagination || {}).has_more !== false && list.length >= 20;
+        } catch (e) { }
+        return { page: page, pagecount: more ? page + 1 : page, limit: 20, list: list };
+      });
+      t.post("/search", async function (req) {
+        var q = body(req), page = Math.max(1, parseInt(q.page, 10) || 1), wd = String(q.wd || "").trim(), list = [];
+        if (wd) try { list = cards(await get("/v1/browse/catalog?" + qs({ q: wd, page: page, limit: 20 }), 180)); } catch (e) { }
+        return { page: page, list: list };
+      });
+      t.post("/detail", async function (req) {
+        var id = body(req).id, vid = String((Array.isArray(id) ? id[0] : id) || "");
+        if (!vid) return { list: [] };
+        var r = await Promise.all([get("/v1/catalog/" + encodeURIComponent(vid) + "/detail", 300).catch(function () { return {}; }), episodes(vid)]);
+        var info = r[0] || {}, eps = r[1];
+        if (!eps.length && !info.title) return { list: [] };
+        var groups = [], seen = {}, froms = [], urls = [];
+        if (eps.length) (await lines(eps[0].token).catch(function () { return []; })).forEach(function (l) {
+          var key = l.p || l.label;
+          if (seen[key] || groups.length >= 40) return;
+          seen[key] = 1;
+          var label = clean(l.label, 20).replace(/[#$|]/g, " ");
+          if (is4k(l.label, l.p) && !/4k/i.test(label)) label = "4K-" + label;
+          if (groups.some(function (g) { return g.label === label; })) label += "-" + (groups.length + 1);
+          groups.push({ p: l.p, label: label });
+        });
+        if (eps.length && !groups.length) groups = [{ p: "", label: "自动线路" }];
+        groups.forEach(function (g) {
+          froms.push(g.label);
+          urls.push(eps.map(function (e, i) { return (clean(e.title, 60).replace(/[$#]/g, " ") || "第" + (i + 1) + "集") + "$" + e.token + "|" + g.p; }).join("#"));
+        });
+        if (eps.length) pick(eps[0].token, "").catch(function () { });
+        return { list: [{ vod_id: vid, vod_name: clean(info.title, 80), vod_pic: info.poster_url || info.backdrop_url || "",
+          vod_remarks: clean(info.remarks || info.episode_progress_text, 40), vod_year: String(info.year || ""), vod_area: info.area || "",
+          vod_actor: (info.actors || []).slice(0, 8).join("、"), vod_director: (info.directors || []).slice(0, 4).join("、"),
+          type_name: KINDS[info.content_kind] || "", vod_content: clean(info.description, 600),
+          vod_play_from: froms.join("$$$"), vod_play_url: urls.join("$$$") }] };
+      });
+      t.post("/play", async function (req) {
+        var a = String(body(req).id || "").split("|"), v = null;
+        try { v = a[0] ? await pick(a[0], a[1] || "") : null; } catch (e) { }
+        return v ? { parse: 0, url: v.url, header: v.header } : { parse: 0, url: "", msg: "搜剧AI线路解析失败，请换线路" };
+      });
+    }
+  };
+})();
+__w4kSites.push(__sjSpider);
+// ==== 搜剧AI end ====
+
 // 原版豆瓣首页（indexs:1，点片子直接全站聚合搜索）
 var __dbHome = {
   meta: { key: "douban", name: "「荐」豆瓣｜禁止倒卖 违者封禁IP", type: 3, indexs: 1 },
