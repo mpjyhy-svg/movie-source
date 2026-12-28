@@ -20488,6 +20488,119 @@ var __sjSpider = (function () {
 __w4kSites.push(__sjSpider);
 // ==== 搜剧AI end ====
 
+// ==== Emby（简易Emby_v1.py 移植） start ====
+var __embySpider = (function () {
+  var zlib = require("node:zlib");
+  var HOST = "https://link01.okemby.org:8443", TOKEN = "305755a70cda4c1abc6b10fae4b0810c", USER = "0cf258acffe14ff69c85a3181ce0dc32";
+  var H = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Referer": HOST + "/", "Accept-Language": "zh-CN,zh;q=0.9" };
+  function send(method, path, params, body, hops) {
+    return new Promise(function (resolve, reject) {
+      var u = new URL(path, HOST);
+      Object.keys(params || {}).forEach(function (k) { u.searchParams.set(k, String(params[k])); });
+      var payload = body ? Buffer.from(JSON.stringify(body)) : null;
+      var h = Object.assign({ "Accept": "application/json", "Accept-Encoding": "gzip" }, H);
+      if (payload) { h["Content-Type"] = "application/json"; h["Content-Length"] = String(payload.length); }
+      var rq = require(u.protocol === "http:" ? "node:http" : "node:https").request(u, { method: method, headers: h }, function (res) {
+        var loc = res.headers.location;
+        if (res.statusCode >= 300 && res.statusCode < 400 && loc && (hops || 0) < 4) {
+          res.resume();
+          send(method, new URL(loc, u).href, null, body, (hops || 0) + 1).then(resolve, reject);
+          return;
+        }
+        var parts = [];
+        res.on("data", function (c) { parts.push(c); });
+        res.on("error", reject);
+        res.on("end", function () {
+          try {
+            if (res.statusCode >= 400) throw new Error("HTTP " + res.statusCode);
+            var b = Buffer.concat(parts);
+            if (res.headers["content-encoding"] === "gzip") b = zlib.gunzipSync(b);
+            resolve(JSON.parse(b.toString("utf8")));
+          } catch (e) { reject(e); }
+        });
+      });
+      rq.setTimeout(15000, function () { rq.destroy(new Error("timeout")); });
+      rq.on("error", reject);
+      rq.end(payload);
+    });
+  }
+  async function get(path, params) {
+    try { return await send("GET", path, Object.assign({}, params || {}, { "X-Emby-Token": TOKEN })); }
+    catch (e) { console.log("Emby请求失败:", path, e.message); return {}; }
+  }
+  var ITEMS = "/emby/Users/" + USER + "/Items";
+  function pic(it) {
+    var tag = (it.ImageTags || {}).Primary;
+    return tag ? HOST + "/emby/Items/" + it.Id + "/Images/Primary?maxWidth=400&tag=" + tag + "&quality=90" : "";
+  }
+  var videos = function (items) {
+    return (items || []).map(function (it) { return { vod_id: it.Id, vod_name: it.Name || "", vod_pic: pic(it), vod_remarks: String(it.ProductionYear || "") }; });
+  };
+  var clean = function (n) { return String(n || "").replace(/#/g, "-").replace(/\$/g, "|").trim(); };
+  var body = function (req) { return (req && req.body) || {}; };
+  return {
+    meta: { key: "emby", name: "「直」Emby", type: 3 },
+    api: async function (t) {
+      t.post("/init", async function () { return {}; });
+      t.post("/home", async function () {
+        var r = await Promise.all([
+          get("/emby/Users/" + USER + "/Views"),
+          get(ITEMS, { SortBy: "DateLastContentAdded", SortOrder: "Descending", IncludeItemTypes: "Movie,Series", Recursive: "true", Fields: "ProductionYear", Limit: 30 })
+        ]);
+        var cls = (r[0].Items || []).filter(function (i) { return i.Name.indexOf("播放列表") < 0 && i.Name.indexOf("相机") < 0; })
+          .map(function (i) { return { type_id: i.Id, type_name: i.Name }; });
+        return { class: cls, filters: {}, list: videos(r[1].Items) };
+      });
+      t.post("/category", async function (req) {
+        var q = body(req), pg = Math.max(parseInt(q.page, 10) || 1, 1);
+        var d = await get(ITEMS, { SortBy: "DateLastContentAdded,SortName", SortOrder: "Descending", IncludeItemTypes: "Movie,Series", Recursive: "true",
+          Fields: "ProductionYear", ParentId: q.id, StartIndex: (pg - 1) * 30, Limit: 30 });
+        var total = d.TotalRecordCount || 0;
+        return { list: videos(d.Items), page: pg, pagecount: Math.max(Math.ceil(total / 30), 1), limit: 30, total: total };
+      });
+      t.post("/search", async function (req) {
+        var q = body(req), pg = Math.max(parseInt(q.page, 10) || 1, 1);
+        var d = await get(ITEMS, { SearchTerm: q.wd || "", Recursive: "true", IncludeItemTypes: "Movie,Series", Fields: "ProductionYear", StartIndex: (pg - 1) * 50, Limit: 50 });
+        return { list: videos(d.Items), page: pg };
+      });
+      t.post("/detail", async function (req) {
+        var id = body(req).id, vid = String((Array.isArray(id) ? id[0] : id) || "");
+        var info = vid ? await get(ITEMS + "/" + encodeURIComponent(vid)) : {};
+        if (!info.Id) return { list: [] };
+        var plays = [];
+        if (!info.IsFolder) {
+          plays.push(clean(info.Name) + "$" + info.Id);
+        } else if (info.Type === "Series") {
+          var seasons = (await get("/emby/Shows/" + vid + "/Seasons", { UserId: USER })).Items || [];
+          var all = await Promise.all(seasons.map(function (s) { return get("/emby/Shows/" + vid + "/Episodes", { SeasonId: s.Id, UserId: USER, Limit: 1000 }); }));
+          all.forEach(function (eps, i) {
+            (eps.Items || []).forEach(function (e) { plays.push(clean(seasons[i].Name) + "|" + clean(e.Name) + "$" + e.Id); });
+          });
+        } else {
+          ((await get(ITEMS, { ParentId: vid })).Items || []).forEach(function (i) { plays.push(clean(i.Name) + "$" + i.Id); });
+        }
+        return { list: [{ vod_id: vid, vod_name: info.Name || "", vod_pic: pic(info), vod_content: String(info.Overview || "暂无简介").replace(/\u00a0/g, " ").trim(),
+          vod_year: String(info.ProductionYear || ""), type_name: (info.Genres || []).join(" / "), vod_play_from: "EMBY", vod_play_url: plays.join("#") }] };
+      });
+      t.post("/play", async function (req) {
+        var id = String(body(req).id || ""), src = {};
+        try {
+          var j = await send("POST", "/emby/Items/" + encodeURIComponent(id) + "/PlaybackInfo",
+            { UserId: USER, IsPlayback: "false", AutoOpenLiveStream: "false", StartTimeTicks: 0, MaxStreamingBitrate: 7000000, "X-Emby-Token": TOKEN },
+            { DeviceProfile: { DirectPlayProfiles: [{ Container: "mp4,m4v,mkv,hls,webm", Type: "Video" }], TranscodingProfiles: [{ Container: "ts", Type: "Video", Protocol: "hls" }] } });
+          src = (j.MediaSources || [{}])[0] || {};
+        } catch (e) { console.log("Emby播放解析失败:", e.message); }
+        var url = src.DirectStreamUrl ? new URL(src.DirectStreamUrl, HOST + "/").href
+          : src.Protocol === "Http" ? (src.Path || "")
+          : src.TranscodingUrl ? new URL(src.TranscodingUrl, HOST + "/").href : "";
+        return url ? { parse: 0, url: url, header: H } : { parse: 0, url: "", msg: "Emby播放解析失败，请稍后重试" };
+      });
+    }
+  };
+})();
+__w4kSites.push(__embySpider);
+// ==== Emby end ====
+
 // 原版豆瓣首页（indexs:1，点片子直接全站聚合搜索）
 var __dbHome = {
   meta: { key: "douban", name: "「荐」豆瓣｜禁止倒卖 违者封禁IP", type: 3, indexs: 1 },
