@@ -17521,7 +17521,8 @@ var __w4kBox = (function () {
         var cr = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(res.headers["content-range"] || "");
         if (!cr || Number(cr[1]) !== expected) { res.destroy(); return _qkEmpty; }
         var parts = [], got = 0;
-        for await (var c of res) { parts.push(c); got += c.length; if (got >= want) break; }
+        // 必须读到流结束：提前 break 会销毁连接，导致每个分块都重新握手
+        for await (var c of res) { parts.push(c); got += c.length; if (got > want) break; }
         if (got >= want) return Buffer.concat(parts, got).subarray(0, want);
       } catch (e) { }
     }
@@ -20601,6 +20602,502 @@ var __embySpider = (function () {
 __w4kSites.push(__embySpider);
 // ==== Emby end ====
 
+// ==== MiNO秒播4K（MiNO秒播4K.py 移植） start ====
+var __minoSpider = (function () {
+  var crypto = require("node:crypto");
+  var UA = "okhttp/4.12.0", HOST = "http://43.248.128.122:578", VER = "1.0.13", PAGE = 20;
+  var VERIFY = "9D3F7BAD0E160DD63437A1D3267AE87C426700E376D505809E1055BBA42C15E9";
+  var rnd = function () { return crypto.randomBytes(16).toString("hex"); };
+  var S = { dev: rnd(), sid: "", sk: null, bk: null, exp: 0, shaking: null, rec: [] };
+  function once(url, method, data, headers, timeout, lax, hops) {
+    return new Promise(function (resolve, reject) {
+      var u = new URL(url), plain = u.protocol === "http:";
+      var h = Object.assign({}, headers || {});
+      if (data) h["Content-Length"] = String(data.length);
+      var rq = require(plain ? "node:http" : "node:https").request(u, { method: method, headers: h, rejectUnauthorized: !lax }, function (res) {
+        var loc = res.headers.location;
+        if (res.statusCode >= 300 && res.statusCode < 400 && loc && (hops || 0) < 4) {
+          res.resume();
+          once(new URL(loc, u).href, "GET", null, headers, timeout, lax, (hops || 0) + 1).then(resolve, reject);
+          return;
+        }
+        var parts = [];
+        res.on("data", function (c) { parts.push(c); });
+        res.on("error", reject);
+        res.on("end", function () {
+          if (res.statusCode >= 400) reject(new Error("HTTP " + res.statusCode));
+          else resolve(Buffer.concat(parts).toString("utf8"));
+        });
+      });
+      rq.setTimeout(timeout || 20000, function () { rq.destroy(new Error("timeout")); });
+      rq.on("error", reject);
+      rq.end(data || undefined);
+    });
+  }
+  async function http(url, method, data, headers, timeout) {
+    try { return await once(url, method || "GET", data, headers, timeout); }
+    catch (e) {
+      if (!/CERT|certificate|SSL/i.test(String(e.code) + e.message)) throw e;
+      return await once(url, method || "GET", data, headers, timeout, true);
+    }
+  }
+  async function handshake() {
+    var ec = crypto.createECDH("prime256v1"), pub = ec.generateKeys();
+    var body = Buffer.from(JSON.stringify({ platform: "android", version: VER, device_id: S.dev, client_pub: pub.toString("base64"),
+      device_brand: "Xiaomi", device_manufacturer: "Xiaomi", device_model: "MI 8", sig_src: "java", so_version: 13 }));
+    var data = JSON.parse(await http(HOST + "/api/v1/security/init", "POST", body, { "User-Agent": UA, "Content-Type": "application/json" })).data || {};
+    if (!data.session_id || !data.server_pub) return false;
+    var secret = ec.computeSecret(Buffer.from(data.server_pub, "base64"));
+    var key = function (info) { return Buffer.from(crypto.hkdfSync("sha256", secret, Buffer.from(data.session_id), Buffer.from(info), 32)); };
+    S.sid = data.session_id;
+    S.sk = key("bwv/apisec/ecdh-signkey/v1");
+    S.bk = key("bwv/apisec/ecdh-bodykey/v1");
+    S.exp = Date.now() + Math.max(60, (parseInt(data.expires_in, 10) || 600) - 60) * 1000;
+    return true;
+  }
+  // 并发请求共用一次握手
+  function ensure() {
+    if (S.sid && Date.now() < S.exp) return Promise.resolve(true);
+    if (!S.shaking) S.shaking = handshake().catch(function (e) { console.log("MiNO握手失败:", e.message); return false; }).finally(function () { S.shaking = null; });
+    return S.shaking;
+  }
+  async function api(path, query, method, body) {
+    var last = {};
+    method = method || "GET";
+    for (var att = 0; att < 2; att++) {
+      if (!await ensure()) return {};
+      var ts = String(Math.floor(Date.now() / 1000)), nonce = rnd(), raw = Buffer.from(body || "");
+      var bhash = crypto.createHash("sha256").update(raw).digest("hex");
+      var q = String(query || "").split("&").filter(Boolean).sort(function (a, b) { var x = a.split("=")[0], y = b.split("=")[0]; return x < y ? -1 : x > y ? 1 : 0; }).join("&");
+      var sid = S.sid, bk = S.bk;
+      var sign = crypto.createHmac("sha256", S.sk).update([method, path, q, bhash, ts, nonce, S.dev, sid, VER].join("\n")).digest("hex");
+      var h = { "User-Agent": UA, "X-Session-Id": sid, "X-Device-Id": S.dev, "X-Version-Code": "13", "X-Device-Risk": "5", "app-os": "android",
+        "app-api-verify-sign": VERIFY, "X-App-Version": VER, "X-Timestamp": ts, "X-Nonce": nonce, "X-Sign": sign, "X-Body-Sha256": bhash };
+      if (raw.length) h["Content-Type"] = "application/json; charset=utf-8";
+      try { last = JSON.parse(await http(HOST + path + (q ? "?" + q : ""), method, raw.length ? raw : null, h)); }
+      catch (e) { console.log("MiNO请求失败:", path, e.message); return last; }
+      var code = last.code;
+      if (att === 0 && [4600, 4601, 401, 4805].indexOf(code) >= 0) {
+        if (code === 4805) S.dev = rnd();
+        S.exp = 0;
+        continue;
+      }
+      var d = last.data;
+      if (d && d.enc === 1 && d.payload) {
+        try {
+          var blob = Buffer.from(d.payload, "base64"), dec = crypto.createDecipheriv("aes-256-gcm", bk, blob.subarray(0, 12));
+          dec.setAuthTag(blob.subarray(blob.length - 16));
+          last.data = JSON.parse(Buffer.concat([dec.update(blob.subarray(12, blob.length - 16)), dec.final()]).toString("utf8"));
+        } catch (e) { console.log("MiNO解密失败:", e.message); }
+      }
+      return last;
+    }
+    return last;
+  }
+  var str = function (x) { return String(x == null ? "" : x).trim(); };
+  var pic = function (u) { u = str(u); return u.indexOf("//") === 0 ? "https:" + u : u; };
+  var list = function (arr) {
+    return (arr || []).map(function (v) {
+      var id = str(v.vod_id), name = str(v.vod_name);
+      if (!id || !name) return null;
+      var rm = str(v.vod_remarks) || [v.vod_year, v.vod_area].filter(Boolean).join("·") || (v.vod_score ? "评分" + v.vod_score : "");
+      return { vod_id: id, vod_name: name, vod_pic: pic(v.vod_pic), vod_remarks: rm };
+    }).filter(Boolean);
+  };
+  var classes = [["4", "动漫"], ["0", "推荐"], ["1", "电影"], ["2", "连续剧"], ["3", "综艺"], ["20", "短剧"], ["21", "少儿"], ["22", "漫剧"], ["23", "纪录片"]]
+    .map(function (c) { return { type_id: c[0], type_name: c[1] }; });
+  var opts = function (a) { return [{ n: a[0], v: "" }].concat(a.slice(1).map(function (x) { return { n: x, v: x }; })); };
+  var years = ["全部"]; for (var y = 2026; y > 2009; y--) years.push(String(y));
+  var FL = [
+    { key: "sort", name: "排序", value: [{ n: "默认", v: "" }, { n: "最热", v: "hits" }, { n: "评分", v: "score" }] },
+    { key: "area", name: "地区", value: opts(["全部", "内地", "中国香港", "中国台湾", "美国", "韩国", "日本", "英国", "法国", "泰国", "印度"]) },
+    { key: "year", name: "年份", value: opts(years) },
+    { key: "lang", name: "语言", value: opts(["全部", "国语", "英语", "日语", "韩语", "粤语"]) }
+  ];
+  var filters = {}; classes.forEach(function (c) { if (c.type_id !== "0") filters[c.type_id] = FL; });
+  async function recommend() {
+    var j = await api("/api/v1/category/videos", "page=1&page_size=" + PAGE + "&type_id=2");
+    var v = list((j.data || {}).videos);
+    if (v.length) S.rec = v;
+    return S.rec;
+  }
+  async function resolve(ticket) {
+    var data = {};
+    try { data = JSON.parse(Buffer.from(ticket.split(".")[0], "base64url").toString("utf8")).data || {}; } catch (e) { }
+    var url = str(data.url), pa = str(data.parse_api).split("\\u00026").join("&").split("\u0002").join("").split("\\u0002").join("");
+    var cands = [];
+    if (!url) return ["", ""];
+    if (pa) {
+      if (pa.charAt(0) === "/") pa = HOST + pa;
+      if (pa.indexOf("{md5}") >= 0) cands.push(pa.split("{md5}").join(crypto.createHash("md5").update(url).digest("hex")), pa.split("{md5}").join(encodeURIComponent(url)));
+      else cands.push(pa + encodeURIComponent(url));
+    }
+    // 总时限 25 秒，避免解析站卡死时播放器一直转圈
+    var deadline = Date.now() + 25000;
+    for (var i = 0; i < cands.length; i++) {
+      for (var n = 0; n < 2 && deadline - Date.now() > 1000; n++) {
+        try {
+          var txt = (await http(cands[i], "GET", null, { "User-Agent": UA }, Math.min(12000, deadline - Date.now()))).trim();
+          if (txt.charAt(0) === "{") {
+            var o = JSON.parse(txt), real = o.url || (o.data || {}).url || "";
+            if (real && typeof real === "object") real = real.url || "";
+            if (str(real).indexOf("http") === 0) return [str(real), cands[i]];
+          } else if (txt.indexOf("http") === 0) return [txt.split("\n")[0].trim(), cands[i]];
+        } catch (e) { }
+      }
+    }
+    return ["", cands[0] || ""];
+  }
+  var body = function (req) { return (req && req.body) || {}; };
+  return {
+    meta: { key: "mino", name: "「直」MiNO秒播4K", type: 3 },
+    api: async function (t) {
+      t.post("/init", async function () { ensure(); return {}; });
+      t.post("/home", async function () { recommend().catch(function () { }); return { class: classes, filters: filters, list: [] }; });
+      t.post("/category", async function (req) {
+        var q = body(req), tid = String(q.id), pg = Math.max(1, parseInt(q.page, 10) || 1);
+        if (tid === "0") return { list: await recommend(), page: pg, pagecount: 1, total: 0, limit: 20 };
+        var query = "type_id=" + encodeURIComponent(tid) + "&page=" + pg + "&page_size=" + PAGE, ext = q.filters || {};
+        ["sort", "area", "year", "lang", "class"].forEach(function (k) { if (ext[k] && ext[k] !== "全部") query += "&" + k + "=" + encodeURIComponent(ext[k]); });
+        var d = (await api("/api/v1/category/videos", query)).data || {}, pag = d.pagination || {}, videos = d.videos || [];
+        return { list: list(videos), page: pg, pagecount: parseInt(pag.total_pages, 10) || (videos.length ? pg + 1 : pg), limit: PAGE, total: parseInt(pag.total, 10) || 0 };
+      });
+      t.post("/search", async function (req) {
+        var q = body(req), pg = Math.max(1, parseInt(q.page, 10) || 1);
+        var d = (await api("/api/v1/search", "page=" + pg + "&wd=" + encodeURIComponent(q.wd || ""))).data || {};
+        var res = { list: list(d.hits), page: pg };
+        if (parseInt(d.total_pages, 10)) res.pagecount = parseInt(d.total_pages, 10);
+        return res;
+      });
+      t.post("/detail", async function (req) {
+        var id = body(req).id, vid = str(Array.isArray(id) ? id[0] : id);
+        if (!vid) return { list: [] };
+        var v = ((await api("/api/v1/video/detail", "id=" + encodeURIComponent(vid))).data || {}).vod_info;
+        if (!v) return { list: [] };
+        var froms = [], urls = [];
+        (v.vod_url_with_player || []).forEach(function (line) {
+          var code = str(line.code), name = str(line.name) || code, seen = {}, eps = [];
+          if (name.toLowerCase().indexOf("4k") < 0) return; // 与 Py 一致：只保留 4K 线路
+          str(line.url).split("#").forEach(function (seg) {
+            var i = seg.indexOf("$");
+            if (i < 0) return;
+            var ep = seg.slice(0, i).trim(), tk = seg.slice(i + 1).trim();
+            if (!ep || !tk || seen[tk]) return;
+            seen[tk] = 1;
+            eps.push(ep + "$" + code + "|" + tk);
+          });
+          if (eps.length) { froms.push(name.replace(/[$#]/g, " ")); urls.push(eps.join("#")); }
+        });
+        if (!froms.length) return { list: [] };
+        return { list: [{ vod_id: str(v.vod_id) || vid, vod_name: str(v.vod_name), vod_pic: pic(v.vod_pic), type_name: str(v.vod_class || v.type_name),
+          vod_year: str(v.vod_year).slice(0, 4), vod_area: str(v.vod_area), vod_actor: str(v.vod_actor), vod_director: str(v.vod_director),
+          vod_remarks: str(v.vod_remarks) || (v.vod_score ? "评分" + v.vod_score : ""), vod_content: str(v.vod_content || v.vod_blurb),
+          vod_play_from: froms.join("$$$"), vod_play_url: urls.join("$$$") }] };
+      });
+      t.post("/play", async function (req) {
+        var pid = str(body(req).id), token = pid.indexOf("|") >= 0 ? pid.slice(pid.indexOf("|") + 1).trim() : pid, hd = { "User-Agent": UA };
+        if (!token) return { parse: 1, url: "", header: hd };
+        var j = await api("/api/v1/vod/ticket", "", "POST", JSON.stringify({ token: token }));
+        var ticket = String(j.code) === "1" ? (j.data || {}).ticket || "" : "";
+        if (ticket) {
+          var r = await resolve(ticket);
+          if (r[0].indexOf("http") === 0) return { parse: 0, url: r[0], header: hd };
+          if (r[1].indexOf("http") === 0) return { parse: 1, url: r[1], header: hd };
+        }
+        return { parse: 1, url: token, header: hd };
+      });
+    }
+  };
+})();
+__w4kSites.push(__minoSpider);
+// ==== MiNO end ====
+
+// ==== Y佬盘（KuKuSpider_v5.py 移植） start ====
+var __ylSpider = (function () {
+  var B = __w4kBox, crypto = require("node:crypto"), zlib = require("node:zlib");
+  var HOSTS = ["https://kzzy.fun", "https://kkgy.cc"], host = HOSTS[0], JAR = {};
+  var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  var IMG = "https://img.1234cdn.com";
+  function raw(url, timeout, hops) {
+    return new Promise(function (resolve, reject) {
+      var u = new URL(url), jar = JAR[u.host] || (JAR[u.host] = {});
+      var h = { "User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9", "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Encoding": "gzip" };
+      var ck = Object.keys(jar).map(function (k) { return k + "=" + jar[k]; }).join("; ");
+      if (ck) h.Cookie = ck;
+      var rq = require("node:https").request(u, { headers: h }, function (res) {
+        (res.headers["set-cookie"] || []).forEach(function (c) { var m = /^([^=;]+)=([^;]*)/.exec(c); if (m) jar[m[1]] = m[2]; });
+        var loc = res.headers.location;
+        if (res.statusCode >= 300 && res.statusCode < 400 && loc && (hops || 0) < 4) {
+          res.resume();
+          raw(new URL(loc, u).href, timeout, (hops || 0) + 1).then(resolve, reject);
+          return;
+        }
+        var parts = [];
+        res.on("data", function (c) { parts.push(c); });
+        res.on("error", reject);
+        res.on("end", function () {
+          try {
+            var b = Buffer.concat(parts);
+            if (res.headers["content-encoding"] === "gzip") b = zlib.gunzipSync(b);
+            resolve({ status: res.statusCode, text: b.toString("utf8") });
+          } catch (e) { reject(e); }
+        });
+      });
+      rq.setTimeout(timeout || 20000, function () { rq.destroy(new Error("timeout")); });
+      rq.on("error", reject);
+      rq.end();
+    });
+  }
+  // 访问验证：sha256(TOKEN:nonce) 前 DIFF 位为 0
+  async function pass(h, html) {
+    var m = /var\s+TOKEN\s*=\s*"([^"]+)"/.exec(html || "");
+    if (!m) return false;
+    var d = /var\s+DIFF\s*=\s*(\d+)/.exec(html), diff = d ? Number(d[1]) : 3, zero = "0".repeat(diff), n = 0;
+    if (diff > 5) return false;
+    while (crypto.createHash("sha256").update(m[1] + ":" + n).digest("hex").slice(0, diff) !== zero) n++;
+    try {
+      var r = await raw(h + "/__gate/verify?c=" + encodeURIComponent(m[1]) + "&n=" + n, 20000);
+      try { return !!JSON.parse(r.text).ok; } catch (e) { return r.status === 200; }
+    } catch (e) { return false; }
+  }
+  var isGate = function (r) { return r.status === 403 || r.status === 521 || r.text.indexOf("正在验证访问环境") >= 0 || (r.text.indexOf("__gate/verify") >= 0 && r.text.length < 4000); };
+  async function get(path, timeout) {
+    var hosts = [host].concat(HOSTS.filter(function (x) { return x !== host; }));
+    for (var i = 0; i < hosts.length; i++) {
+      try {
+        var r = await raw(hosts[i] + path, timeout);
+        if (isGate(r)) {
+          if (!await pass(hosts[i], r.text)) continue;
+          r = await raw(hosts[i] + path, timeout);
+          if (isGate(r)) continue;
+        }
+        host = hosts[i];
+        return r.text;
+      } catch (e) { console.log("Y佬盘请求失败:", e.message); }
+    }
+    return "";
+  }
+  var unesc = function (s) {
+    return String(s || "").replace(/&#x([0-9a-f]+);/gi, function (_, x) { return String.fromCodePoint(parseInt(x, 16)); })
+      .replace(/&#(\d+);/g, function (_, x) { return String.fromCodePoint(Number(x)); })
+      .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&nbsp;/g, " ").replace(/&middot;/g, "·").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  };
+  var txt = function (s) { return unesc(String(s || "").replace(/<[^>]+>/g, "")).trim(); };
+  var poster = function (d, id, n) { return IMG + "/img/" + d + "/" + id + "/" + (n || 256) + ".avif"; };
+  function pickImg(block, d, id) {
+    var re = /(?:data-src|data-original|src)\s*=\s*"([^"]+?\.(?:jpe?g|png|webp)(?:\?[^"]*)?)"/g, m;
+    while ((m = re.exec(block))) {
+      var u = unesc(m[1]);
+      if (u.indexOf(id) >= 0) return u.indexOf("//") === 0 ? "https:" + u : u.indexOf("http") === 0 ? u : IMG + u;
+    }
+    return poster(d, id);
+  }
+  function byClass(block, names) {
+    for (var i = 0; i < names.length; i++) {
+      var m = new RegExp('<(\\w+)\\b[^>]*class="(?:[^"]*\\s)?' + names[i] + '(?:\\s[^"]*)?"[^>]*>([\\s\\S]*?)</\\1>').exec(block);
+      if (m && txt(m[2])) return txt(m[2]).replace(/\s+/g, " ");
+    }
+    return "";
+  }
+  function cards(h) {
+    var re = /href="(?:https?:\/\/[^\/"]+)?\/father\/(mv|tv|ac)\/(\w+)[^"]*"/g, m, starts = {}, order = [], out = [];
+    while ((m = re.exec(h))) {
+      var key = m[1] + "/" + m[2];
+      if (!(key in starts)) { starts[key] = Math.max(0, h.lastIndexOf("<", m.index)); order.push(key); }
+    }
+    order.forEach(function (key, i) {
+      var p = key.split("/"), next = i + 1 < order.length ? starts[order[i + 1]] : h.length;
+      var block = h.slice(starts[key], Math.min(next, starts[key] + 3000));
+      var title = byClass(block, ["card__title", "rrow__title"]);
+      if (!title) { var a = /(?:aria-label|title|alt)="([^"]+)"/.exec(block); title = a ? unesc(a[1]).trim() : ""; }
+      if (title) out.push({ vod_id: key, vod_name: title, vod_pic: pickImg(block, p[0], p[1]), vod_remarks: byClass(block, ["card__meta", "rrow__meta"]).slice(0, 40) });
+    });
+    return out;
+  }
+  function searchRows(h) {
+    var re = /<(?:article|li|div)\b[^>]*>/g, m, heads = [], out = [], seen = {};
+    while ((m = re.exec(h))) {
+      var d = /data-dir="(mv|tv|ac)"/.exec(m[0]), v = /data-id="(\w+)"/.exec(m[0]);
+      if (d && v) heads.push([m.index, d[1], v[1]]);
+    }
+    heads.forEach(function (x, i) {
+      var block = h.slice(x[0], i + 1 < heads.length ? heads[i + 1][0] : x[0] + 4000), id = x[1] + "/" + x[2];
+      var title = byClass(block, ["rrow__title", "card__title"]);
+      if (!title || seen[id]) return;
+      seen[id] = 1;
+      out.push({ vod_id: id, vod_name: title, vod_pic: pickImg(block, x[1], x[2]), vod_remarks: byClass(block, ["rrow__meta", "rrow__desc"]).slice(0, 60) });
+    });
+    return out.length ? out : cards(h);
+  }
+  function detailInfo(h) {
+    var info = { vod_name: "", vod_content: "", vod_year: "", vod_remarks: "", minutes: 0 };
+    var m = /<title>([\s\S]*?)<\/title>/.exec(h);
+    if (m) info.vod_name = txt(m[1]).replace(/\s*-\s*库库光影\s*$/, "");
+    var d = /name="description"\s+content="([^"]*)"/.exec(h);
+    if (d) info.vod_content = unesc(d[1]).trim();
+    var y = /\((\d{4})\)/.exec(info.vod_name);
+    if (y) { info.vod_year = y[1]; info.vod_name = info.vod_name.replace("(" + y[1] + ")", "").trim(); }
+    info.vod_remarks = (h.match(/class="meta__item"[^>]*>[\s\S]*?<\//g) || []).map(function (t) { return txt(t.slice(t.indexOf(">") + 1, -2)); }).filter(Boolean).join(" · ").slice(0, 80);
+    var mm = /(?<!\d)(\d{2,3})\s*分钟/.exec(h.replace(/<[^>]+>/g, " "));
+    info.minutes = mm ? Number(mm[1]) : 0;
+    return info;
+  }
+  function resources(j) {
+    var g = {};
+    if (!j || j.code !== 200) return g;
+    ((j.data || {}).pan || []).forEach(function (it) {
+      var url = String(it.url || "").trim();
+      if (!url) return;
+      url = unesc(url).split("#")[0];
+      if (it.code && url.indexOf("pwd=") < 0) url += (url.indexOf("?") >= 0 ? "&" : "?") + "pwd=" + it.code;
+      var name = it.pan || "网盘";
+      (g[name] = g[name] || []).push({ title: String(it.title || "").trim(), url: url });
+    });
+    return g;
+  }
+  var rank = function (t) { t = String(t || "").toLowerCase(); return /2160p|4k|uhd/.test(t) ? [4, "4K"] : /1080[pi]/.test(t) ? [3, "1080P"] : t.indexOf("720p") >= 0 ? [2, "720P"] : [1, ""]; };
+  function epNo(name) {
+    var n = String(name || "").replace(/\.(mp4|mkv|avi|ts|mov|m4v|flv|wmv|webm|rmvb|m2ts|iso)$/i, "");
+    var m = /[Ss](\d{1,2})[ ._-]?[Ee][Pp]?(\d{1,4})/.exec(n);
+    if (m) return [Number(m[1]), Number(m[2])];
+    var s = /第\s*(\d{1,2})\s*季|(?<![A-Za-z])[Ss](\d{1,2})(?!\d)/.exec(n), season = s ? Number(s[1] || s[2]) : 1;
+    m = /第\s*(\d{1,4})\s*[集话話期]/.exec(n) || /(?<![A-Za-z])[Ee][Pp]?[ ._]?(\d{1,4})(?!\d)/.exec(n) || /^\D{0,2}(\d{1,3})(?![\dKkPp])/.exec(n) || /\[(\d{1,3})\]/.exec(n);
+    return m ? [season, Number(m[1])] : null;
+  }
+  var sizeStr = function (v) { v = Number(v) || 0; if (!v) return ""; var g = v / 1073741824; return g >= 1 ? g.toFixed(1) + "GB" : Math.floor(v / 1048576) + "MB"; };
+  var clean = function (t, n) { return String(t || "").replace(/[\s$#|]+/g, " ").trim().slice(0, n || 60); };
+  function quality(text) {
+    var t = String(text || "").toLowerCase(), q = [rank(t)[1]];
+    [[/remux/, "REMUX"], [/原盘|blu-?ray.*(avc|hevc)/, "原盘"], [/杜比视界|dolby.?vision|(?<![a-z])dv(?![a-z])|dovi/, "杜比视界"], [/hdr/, "HDR"], [/60帧|60fps/, "60帧"]]
+      .forEach(function (p) { if (p[0].test(t)) q.push(p[1]); });
+    return q.filter(Boolean).join(" ");
+  }
+  var mbps = function (size, sec) { return (size * 8 / sec / 1e6); };
+  function fileLabel(f, title, minutes) {
+    var name = f.file_name || "", size = Number(f.size) || 0, dur = Number(f.duration) || 0;
+    var rate = size && dur > 60 ? mbps(size, dur).toFixed(1) + "Mbps" : size && minutes ? "约" + mbps(size, minutes * 60).toFixed(0) + "Mbps" : "";
+    var q = quality(name);
+    if (!rank(name)[1]) q = (rank(title)[1] + " " + q).trim();
+    return clean([q || "画质未标", sizeStr(size), rate].filter(Boolean).join(" · ") + " · " + clean(name, 30), 80);
+  }
+  var cmp = function (a, b) { return a < b ? -1 : a > b ? 1 : 0; };
+  function epCmp(a, b) { if (!a || !b) return (a ? 0 : 1) - (b ? 0 : 1); return a[0] - b[0] || a[1] - b[1]; }
+  var videos = async function (kind, url, limit) {
+    var all = await B.panList(kind, url, limit);
+    return all.filter(function (f) { return !f.file_name || !/\.(jpg|jpeg|png|gif|txt|nfo|srt|ass|ssa|sup|zip|rar|7z|pdf|url|html?)$/i.test(f.file_name); });
+  };
+  async function episodeLine(kind, label, url) {
+    var rows = (await videos(kind, url, 200)).map(function (f) { return { ep: epNo(f.file_name), name: f.file_name || "", f: f }; });
+    rows.sort(function (a, b) { return epCmp(a.ep, b.ep) || a.name.localeCompare(b.name, "zh", { numeric: true }); });
+    var multi = new Set(rows.filter(function (r) { return r.ep; }).map(function (r) { return r.ep[0]; })).size > 1;
+    var pad = function (n) { return (n < 10 ? "0" : "") + n; };
+    return rows.map(function (r) {
+      var lb = r.ep ? (multi ? "S" + pad(r.ep[0]) + " " : "") + "第" + pad(r.ep[1]) + "集" : clean(r.name, 40);
+      var size = Number(r.f.size) || 0, dur = Number(r.f.duration) || 0;
+      var extra = [quality(r.name), sizeStr(size), size && dur > 60 ? mbps(size, dur).toFixed(1) + "Mbps" : ""].filter(Boolean).join(" ");
+      return clean(lb + " " + extra, 80) + "$" + label + "|" + url + "|" + r.f.fid;
+    });
+  }
+  function shareLabel(i, it, series) {
+    var ep = series ? epNo(it.title) : null, pad = function (n) { return (n < 10 ? "0" : "") + n; };
+    return clean([pad(i + 1), ep ? "S" + pad(ep[0]) + "E" + pad(ep[1]) : "", rank(it.title)[1], clean(it.title, 30)].filter(Boolean).join(" · "), 70);
+  }
+  async function playLines(groups, series, minutes) {
+    var names = ["夸克", "UC"], deadline = new Promise(function (r) { setTimeout(r, 10000); });
+    var jobs = names.map(function (name) {
+      var kind = name === "UC" ? "uc" : "quark";
+      var items = (groups[name] || []).slice().sort(function (a, b) {
+        var x = series ? epNo(a.title) : null, y = series ? epNo(b.title) : null;
+        return (series ? epCmp(x, y) : 0) || rank(b.title)[0] - rank(a.title)[0];
+      });
+      var got = [], ts = items.slice(0, 6).map(function (it, i) {
+        return (series ? episodeLine(kind, name, it.url) : videos(kind, it.url, 60)).then(function (v) { got[i] = v; }, function () { });
+      });
+      return { name: name, items: items, got: got, wait: Promise.all(ts) };
+    });
+    var froms = [], urls = [];
+    for (var j = 0; j < jobs.length; j++) {
+      var job = jobs[j], name = job.name, items = job.items;
+      if (!items.length) continue;
+      await Promise.race([job.wait, deadline]);
+      var got = job.got.slice();
+      var eps = items.filter(function (_, i) { return !(got[i] && got[i].length); }).slice(0, 40)
+        .map(function (it, i) { return shareLabel(i, it, series) + "$" + name + "|" + it.url; });
+      if (series) {
+        got.filter(function (g) { return g && g.length; }).sort(function (a, b) { return b.length - a.length; })
+          .forEach(function (line, i) { froms.push(name + (i + 1) + "(" + line.length + "集)"); urls.push(line.join("#")); });
+        if (eps.length) { froms.push(name + "·其他"); urls.push(eps.join("#")); }
+        continue;
+      }
+      var files = [];
+      got.forEach(function (g, i) { (g || []).forEach(function (f) { files.push({ f: f, it: items[i] }); }); });
+      var big = function (x) { return Number(x.f.size) > 300 * 1048576; };
+      if (files.some(big)) files = files.filter(big);
+      files.sort(function (a, b) { return rank((b.f.file_name || "") + " " + b.it.title)[0] - rank((a.f.file_name || "") + " " + a.it.title)[0] || Number(b.f.size) - Number(a.f.size); });
+      var seen = {}, rows = [];
+      files.forEach(function (x) {
+        var key = x.f.file_name + "|" + x.f.size;
+        if (seen[key]) return;
+        seen[key] = 1;
+        rows.push(fileLabel(x.f, x.it.title, minutes) + "$" + name + "|" + x.it.url + "|" + x.f.fid);
+      });
+      froms.push(name);
+      urls.push(rows.concat(eps).join("#"));
+    }
+    return { froms: froms, urls: urls };
+  }
+  var body = function (req) { return (req && req.body) || {}; };
+  var page = function (q) { return Math.max(1, parseInt(q.page, 10) || 1); };
+  return {
+    meta: { key: "ylpan", name: "「盘」Y佬盘", type: 3 },
+    api: async function (t) {
+      var prefix = t.prefix;
+      t.get("/w4k/:tok", function (req, reply) { return B.w4kStream(req, reply); });
+      t.post("/init", async function () { return {}; });
+      t.post("/home", async function () {
+        var paths = ["/father", "/father/list?dir=mv&page=1", "/father/list?dir=tv&page=1", "/father/list?dir=ac&page=1"];
+        var first = cards(await get(paths[0], 8000));
+        var rest = await Promise.all(paths.slice(1).map(async function (p) { return cards(await get(p, 8000)); }));
+        var seen = {}, list = first.slice(0, 24).concat(rest[0].slice(0, 12), rest[1].slice(0, 12), rest[2].slice(0, 12))
+          .filter(function (v) { if (seen[v.vod_id]) return false; seen[v.vod_id] = 1; return true; });
+        return { class: [{ type_id: "mv", type_name: "电影" }, { type_id: "tv", type_name: "剧集" }, { type_id: "ac", type_name: "动漫" }, { type_id: "hot", type_name: "热门" }], filters: {}, list: list };
+      });
+      t.post("/category", async function (req) {
+        var q = body(req), pg = page(q), tid = String(q.id || "mv");
+        var list = cards(await get(tid === "hot" ? "/father/hot?dir=mv&page=" + pg : "/father/list?dir=" + encodeURIComponent(tid) + "&page=" + pg));
+        return { page: pg, pagecount: list.length >= 40 ? pg + 1 : pg, limit: list.length, list: list };
+      });
+      t.post("/search", async function (req) {
+        var q = body(req), pg = page(q), key = String(q.wd || "").trim(), list = [];
+        var base = key.replace(/\s*(第[一二三四五六七八九十\d]+[季部]|[(（]\d{4}[)）])\s*/g, " ").trim();
+        var words = [key, base, base.split(/[\s:：·]+/)[0]].filter(function (w, i, a) { return w && (w.length >= 2 || w === key) && a.indexOf(w) === i; });
+        for (var i = 0; i < words.length && !list.length; i++) list = searchRows(await get("/father/search?q=" + encodeURIComponent(words[i]) + "&page=" + pg, 8000));
+        return { page: pg, list: list };
+      });
+      t.post("/detail", async function (req) {
+        var id = body(req).id, vid = String((Array.isArray(id) ? id[0] : id) || "");
+        if (!vid) return { list: [] };
+        var p = vid.indexOf("/") >= 0 ? vid.split("/") : ["mv", vid], d = p[0], v = p[1];
+        var r = await Promise.all([get("/father/" + d + "/" + v), get("/api/father/resources?dir=" + d + "&id=" + v)]);
+        var info = detailInfo(r[0]), j = null;
+        try { j = JSON.parse(r[1]); } catch (e) { }
+        var lines = await playLines(resources(j), d === "tv" || d === "ac", info.minutes);
+        return { list: [{ vod_id: d + "/" + v, vod_name: info.vod_name, vod_pic: poster(d, v, 512), vod_year: info.vod_year, vod_remarks: info.vod_remarks, vod_content: info.vod_content,
+          vod_play_from: lines.froms.join("$$$") || "暂无资源", vod_play_url: lines.urls.join("$$$") }] };
+      });
+      t.post("/play", async function (req) {
+        var a = String(body(req).id || "").split("|"), kind = a[0] === "UC" ? "uc" : "quark", url = a[1] || "", fid = a[2] || "";
+        var list = url ? await videos(kind, url, 200) : [];
+        var f = fid ? list.find(function (x) { return x.fid === fid; }) : list.slice().sort(function (x, y) { return Number(y.size) - Number(x.size); })[0];
+        if (!f) return { parse: 0, url: "", msg: "资源已失效，请换一条" };
+        return await B.panPlay(kind, B.panPack(kind, f), QJn(req) + prefix);
+      });
+    }
+  };
+})();
+__w4kSites.push(__ylSpider);
+// ==== Y佬盘 end ====
+
 // 原版豆瓣首页（indexs:1，点片子直接全站聚合搜索）
 var __dbHome = {
   meta: { key: "douban", name: "「荐」豆瓣｜禁止倒卖 违者封禁IP", type: 3, indexs: 1 },
@@ -20624,7 +21121,7 @@ var __dbHome = {
 __w4kSites.unshift(__dbHome);
 // 排序：豆瓣 → 全部「直」→ 其余
 (function () {
-  var rank = function (x) { return x.meta.key === "douban" ? 0 : String(x.meta.name).indexOf("「直」") >= 0 ? 1 : 2; };
+  var rank = function (x) { return x.meta.key === "douban" ? 0 : String(x.meta.name).indexOf("「直」") >= 0 ? 1 : x.meta.key === "ylpan" ? 2 : 3; };
   __w4kSites.sort(function (a, b) { return rank(a) - rank(b); });
 })();
 /* ==== 豆瓣荐片首页 end ==== */
